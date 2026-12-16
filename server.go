@@ -12,9 +12,18 @@ import (
 	"sync"
 )
 
+// Server runs one HTTP listener per configured Pair, each on its own port.
 type Server struct {
-	cfg      Config
-	backfill chan backfillJob
+	listeners []*http.Server
+}
+
+// handler serves a single (cold, hot) pair. One instance per pair.
+// Embeds Pair so its fields (ColdDir, HotDir, StripPrefix, Port, ...) promote.
+type handler struct {
+	Pair
+	backfill   chan backfillJob
+	inflight   map[string]struct{}
+	inflightMu sync.Mutex
 }
 
 type backfillJob struct {
@@ -24,48 +33,47 @@ type backfillJob struct {
 }
 
 func NewServer(cfg Config) *Server {
-	s := &Server{
-		cfg:      cfg,
-		backfill: make(chan backfillJob, 256),
-	}
-
-	if s.hotEnabled() {
-		for i := 0; i < cfg.BackfillWorkers; i++ {
-			go s.backfillWorker()
+	s := &Server{}
+	for _, p := range cfg.Pairs {
+		h := &handler{
+			Pair:     p,
+			backfill: make(chan backfillJob, 256),
+			inflight: make(map[string]struct{}),
 		}
+		if h.hotEnabled() {
+			for i := 0; i < p.BackfillWorkers; i++ {
+				go h.backfillWorker()
+			}
+		}
+		s.listeners = append(s.listeners, &http.Server{Addr: fmt.Sprintf(":%d", p.Port), Handler: h})
 	}
-
 	return s
 }
 
-func (s *Server) hotEnabled() bool {
-	return s.cfg.HotDir != "" && dirExists(s.cfg.HotDir)
-}
-
-func (s *Server) backfillWorker() {
-	for job := range s.backfill {
-		if !markInflight(job.key) {
-			continue
-		}
-		err := copyFile(job.coldPath, job.hotPath)
-		clearInflight(job.key)
-		if err != nil {
-			log.Printf("[backfill] %s: %v", job.key, err)
-		} else {
-			log.Printf("[backfill] done %s", job.key)
-		}
+// Start launches one goroutine per pair and blocks forever.
+func (s *Server) Start() {
+	for _, ls := range s.listeners {
+		ls := ls
+		go func() {
+			if err := ls.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("[%s] %v", ls.Addr, err)
+			}
+		}()
 	}
+	log.Printf("serving %d pair(s) on ports %v", len(s.listeners), s.addrs())
+	select {}
 }
 
-func (s *Server) enqueueBackfill(key, coldPath, hotPath string) {
-	select {
-	case s.backfill <- backfillJob{key: key, coldPath: coldPath, hotPath: hotPath}:
-	default:
-		log.Printf("[backfill] queue full, dropping %s", key)
+func (s *Server) addrs() []string {
+	out := make([]string, len(s.listeners))
+	for i, ls := range s.listeners {
+		out[i] = ls.Addr
 	}
+	return out
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// ServeHTTP implements http.Handler for a single pair.
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		corsHeaders(w)
 		w.WriteHeader(http.StatusNoContent)
@@ -84,8 +92,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := strings.TrimPrefix(r.URL.Path, "/")
-	if s.cfg.StripPrefix != "" {
-		key = strings.TrimPrefix(key, strings.TrimPrefix(s.cfg.StripPrefix, "/")+"/")
+	if h.StripPrefix != "" {
+		key = strings.TrimPrefix(key, strings.TrimPrefix(h.StripPrefix, "/")+"/")
 	}
 	if key == "" {
 		http.Error(w, "Not found", http.StatusNotFound)
@@ -95,39 +103,39 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ct := mimeFromPath(key)
 
 	// 1. Check hot cache
-	if s.hotEnabled() {
-		hotPath := filepath.Join(s.cfg.HotDir, filepath.FromSlash(key))
+	if h.hotEnabled() {
+		hotPath := filepath.Join(h.HotDir, filepath.FromSlash(key))
 		if f, stat, ok := openFile(hotPath); ok {
 			defer f.Close()
-			s.serveStream(w, r, f, ct, stat.Size(), "hot")
+			h.serveStream(w, r, f, ct, stat.Size(), "hot")
 			return
 		}
 	}
 
 	// 2. Serve from cold storage
-	coldPath := filepath.Join(s.cfg.ColdDir, filepath.FromSlash(key))
+	coldPath := filepath.Join(h.ColdDir, filepath.FromSlash(key))
 	f, stat, ok := openFile(coldPath)
 	if !ok {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
 	defer f.Close()
-	s.serveStream(w, r, f, ct, stat.Size(), "cold")
+	h.serveStream(w, r, f, ct, stat.Size(), "cold")
 
-	// 3. Async backfill cold → hot
-	if s.hotEnabled() {
-		hotPath := filepath.Join(s.cfg.HotDir, filepath.FromSlash(key))
-		s.enqueueBackfill(key, coldPath, hotPath)
+	// 3. Async backfill cold -> hot
+	if h.hotEnabled() {
+		hotPath := filepath.Join(h.HotDir, filepath.FromSlash(key))
+		h.enqueueBackfill(key, coldPath, hotPath)
 	}
 }
 
-func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, body io.ReadCloser, contentType string, size int64, source string) {
+func (h *handler) serveStream(w http.ResponseWriter, r *http.Request, body io.ReadCloser, contentType string, size int64, source string) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	corsHeaders(w)
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", s.cfg.CacheMaxAge))
+	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", h.CacheMaxAge))
 	w.Header().Set("X-Cache", source)
 	if size >= 0 {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
@@ -136,6 +144,49 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, body io.Rea
 	if r.Method != http.MethodHead {
 		io.Copy(w, body)
 	}
+}
+
+func (h *handler) hotEnabled() bool {
+	return h.HotDir != "" && dirExists(h.HotDir)
+}
+
+func (h *handler) enqueueBackfill(key, coldPath, hotPath string) {
+	select {
+	case h.backfill <- backfillJob{key: key, coldPath: coldPath, hotPath: hotPath}:
+	default:
+		log.Printf("[backfill %d] queue full, dropping %s", h.Index, key)
+	}
+}
+
+func (h *handler) backfillWorker() {
+	for job := range h.backfill {
+		if !h.markInflight(job.key) {
+			continue
+		}
+		err := copyFile(job.coldPath, job.hotPath)
+		h.clearInflight(job.key)
+		if err != nil {
+			log.Printf("[backfill %d] %s: %v", h.Index, job.key, err)
+		} else {
+			log.Printf("[backfill %d] done %s", h.Index, job.key)
+		}
+	}
+}
+
+func (h *handler) markInflight(key string) bool {
+	h.inflightMu.Lock()
+	defer h.inflightMu.Unlock()
+	if _, ok := h.inflight[key]; ok {
+		return false
+	}
+	h.inflight[key] = struct{}{}
+	return true
+}
+
+func (h *handler) clearInflight(key string) {
+	h.inflightMu.Lock()
+	defer h.inflightMu.Unlock()
+	delete(h.inflight, key)
 }
 
 // --- helpers ---
@@ -200,25 +251,4 @@ func copyFile(src, dst string) error {
 	}
 	out.Close()
 	return os.Rename(tmp, dst)
-}
-
-var (
-	inflightMu   sync.Mutex
-	inflightKeys = make(map[string]bool)
-)
-
-func markInflight(key string) bool {
-	inflightMu.Lock()
-	defer inflightMu.Unlock()
-	if inflightKeys[key] {
-		return false
-	}
-	inflightKeys[key] = true
-	return true
-}
-
-func clearInflight(key string) {
-	inflightMu.Lock()
-	defer inflightMu.Unlock()
-	delete(inflightKeys, key)
 }

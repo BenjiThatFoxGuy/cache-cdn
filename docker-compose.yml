@@ -1,4 +1,9 @@
 # Example docker-compose for cache-cdn.
+# Single pair (default): COLD_DIR / HOT_DIR / LISTEN_ADDR as before.
+# Multiple pairs: index them (COLD_DIR_0, COLD_DIR_1, ...). Each pair listens
+# on PORT_START+Index (or PORT_<i> if set), sequential by default.
+#
+# Example: two pairs (data on :8080, thumbs on :8081) in one container.
 # Cold storage can be any rclone remote, NFS mount, or local path.
 # Hot cache is optional - any fast/ephemeral mount (e.g. S3/R2 bucket via rclone).
 
@@ -6,30 +11,49 @@ services:
   cdn:
     build: .
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8080:8080"   # pair 0 (data)
+      - "127.0.0.1:8081:8081"   # pair 1 (thumbs)
     environment:
-      - LISTEN_ADDR=:8080
-      - COLD_DIR=/cold
-      - HOT_DIR=/hot
-      - STRIP_PREFIX=
-      - BACKFILL_WORKERS=4
-      - CACHE_MAX_AGE=86400
+      LISTEN_ADDR: ":8080"   # pair 0; pair 1 goes to :8081
+      BACKFILL_WORKERS: "4"
+      CACHE_MAX_AGE: "86400"
+      # pair 0: data
+      COLD_DIR_0: /cold-data
+      HOT_DIR_0: /hot-data
+      # pair 1: thumbs
+      COLD_DIR_1: /cold-thumbs
+      HOT_DIR_1: /hot-thumbs
     volumes:
-      - cold-storage:/cold:ro
-      - hot-cache:/hot
+      - cold-data:/cold-data:ro
+      - hot-data:/hot-data
+      - cold-thumbs:/cold-thumbs:ro
+      - hot-thumbs:/hot-thumbs
     restart: unless-stopped
 
 volumes:
-  cold-storage:
+  cold-data:
     driver: rclone
     driver_opts:
-      remote: "myremote:${COLD_PATH}"
+      remote: "myremote:${COLD_DATA_PATH}"
       vfs_cache_mode: "full"
       vfs_cache_max_size: "${VFS_CACHE_MAX_SIZE:-10G}"
       allow_other: "true"
-  hot-cache:
+  hot-data:
     driver: rclone
     driver_opts:
-      remote: "s3remote:${HOT_BUCKET}"
+      remote: "s3remote:${HOT_DATA_BUCKET}"
+      vfs_cache_mode: "full"
+      allow_other: "true"
+  cold-thumbs:
+    driver: rclone
+    driver_opts:
+      remote: "myremote:${COLD_THUMBS_PATH}"
+      vfs_cache_mode: "full"
+      vfs_cache_max_size: "${VFS_CACHE_MAX_SIZE:-10G}"
+      allow_other: "true"
+  hot-thumbs:
+    driver: rclone
+    driver_opts:
+      remote: "s3remote:${HOT_THUMBS_BUCKET}"
       vfs_cache_mode: "full"
       allow_other: "true"
