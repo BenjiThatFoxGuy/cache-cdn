@@ -1,0 +1,35 @@
+# Example docker-compose for cache-cdn.
+# Cold storage can be any rclone remote, NFS mount, or local path.
+# Hot cache is optional - any fast/ephemeral mount (e.g. S3/R2 bucket via rclone).
+
+services:
+  cdn:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - LISTEN_ADDR=:8080
+      - COLD_DIR=/cold
+      - HOT_DIR=/hot
+      - STRIP_PREFIX=
+      - BACKFILL_WORKERS=4
+      - CACHE_MAX_AGE=86400
+    volumes:
+      - cold-storage:/cold:ro
+      - hot-cache:/hot
+    restart: unless-stopped
+
+volumes:
+  cold-storage:
+    driver: rclone
+    driver_opts:
+      remote: "myremote:${COLD_PATH}"
+      vfs_cache_mode: "full"
+      vfs_cache_max_size: "${VFS_CACHE_MAX_SIZE:-10G}"
+      allow_other: "true"
+  hot-cache:
+    driver: rclone
+    driver_opts:
+      remote: "s3remote:${HOT_BUCKET}"
+      vfs_cache_mode: "full"
+      allow_other: "true"
